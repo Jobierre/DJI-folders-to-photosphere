@@ -346,8 +346,36 @@ def main():
 
 
 def process_folder(folder_path, output_path, folder_name, prefix, dry_run):
-    # Sera implémenté en Task 6
-    print(f"{prefix} → (à implémenter)")
+    mode, jpg_paths, angles = classify_panorama(folder_path)
+
+    if mode == "skip":
+        print(f"{prefix} → SKIP (photo unique)")
+        return
+
+    if dry_run:
+        print(f"{prefix} → {mode} ({len(jpg_paths)} photos) → {output_path} [DRY-RUN]")
+        return
+
+    print(f"{prefix} → {mode} ({len(jpg_paths)} photos)...", end=" ", flush=True)
+
+    try:
+        if mode == "flat":
+            result = stitch_flat(jpg_paths)
+            is_sphere = False
+        else:  # sphere
+            items = list(zip(jpg_paths, [p for p, _ in angles], [y for _, y in angles]))
+            result = stitch_sphere(items)
+            is_sphere = True
+
+        if result is None:
+            print(f"✗ ERREUR: assemblage échoué")
+            return
+
+        save_panorama(result, output_path, jpg_paths[0], is_sphere=is_sphere)
+        print(f"✓ {os.path.basename(output_path)}")
+
+    except Exception as e:
+        print(f"✗ ERREUR: {e}")
 
 
 if __name__ == "__main__":
