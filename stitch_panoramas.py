@@ -5,6 +5,7 @@ import re
 import sys
 import cv2
 import numpy as np
+from PIL import Image
 
 PANORAMA_DIR = "PANORAMA"
 OUTPUT_DIR = "OUTPUT"
@@ -86,6 +87,129 @@ def stitch_flat(jpg_paths: list) -> "np.ndarray | None":
 
     # Convertir BGR → RGB pour cohérence avec le reste du pipeline
     return cv2.cvtColor(pano, cv2.COLOR_BGR2RGB)
+
+
+def project_to_equirec(img_arr: np.ndarray,
+                        pitch_deg: float, yaw_deg: float,
+                        fov_h: float, fov_v: float,
+                        eq_w: int, eq_h: int):
+    """
+    Projette une image rectilinéaire sur un canvas équirectangulaire.
+
+    Système de coordonnées monde : X=Est, Y=Nord, Z=Haut.
+    Yaw DJI : cap compas (0°=Nord, 90°=Est, -90°=Ouest).
+    Pitch DJI : 0°=horizontal, -90°=nadir, +90°=zénith.
+
+    Retourne (rgb_weighted, weight_mask).
+    """
+    H_img, W_img = img_arr.shape[:2]
+    f_x = (W_img / 2) / np.tan(np.radians(fov_h / 2))
+    f_y = (H_img / 2) / np.tan(np.radians(fov_v / 2))
+
+    yaw_rad = np.radians(yaw_deg)
+    pitch_rad = np.radians(pitch_deg)
+
+    # Grille équirectangulaire → angles sphériques monde
+    xs = np.arange(eq_w)
+    ys = np.arange(eq_h)
+    XX, YY = np.meshgrid(xs, ys)
+
+    lon = (XX / eq_w) * 2 * np.pi - np.pi          # -π à +π
+    lat = np.pi / 2 - (YY / eq_h) * np.pi          # +π/2 à -π/2
+
+    # Vecteur monde unitaire (X=Est, Y=Nord, Z=Haut)
+    Xw = np.cos(lat) * np.sin(lon)
+    Yw = np.cos(lat) * np.cos(lon)
+    Zw = np.sin(lat)
+
+    # Axe de visée de la caméra dans le repère monde
+    Fz = np.array([
+        np.cos(pitch_rad) * np.sin(yaw_rad),
+        np.cos(pitch_rad) * np.cos(yaw_rad),
+        np.sin(pitch_rad)
+    ])
+
+    # Axe droite caméra (Fz × Z_monde, normalisé)
+    world_up = np.array([0.0, 0.0, 1.0])
+    Fx = np.cross(Fz, world_up)
+    norm = np.linalg.norm(Fx)
+    if norm < 1e-6:
+        # Caméra pointing exactement vers le zénith ou nadir : axe arbitraire
+        Fx = np.array([1.0, 0.0, 0.0])
+    else:
+        Fx = Fx / norm
+
+    # Axe bas caméra (Fz × Fx → Y caméra pointe vers le bas en convention image)
+    Fy = np.cross(Fz, Fx)
+
+    # Projection monde → repère caméra
+    Xc = Xw * Fx[0] + Yw * Fx[1] + Zw * Fx[2]   # droite
+    Yc = Xw * Fy[0] + Yw * Fy[1] + Zw * Fy[2]   # bas
+    Zc = Xw * Fz[0] + Yw * Fz[1] + Zw * Fz[2]   # avant
+
+    valid = Zc > 1e-6
+
+    x_img = np.where(valid, f_x * Xc / Zc + W_img / 2, -1.0)
+    y_img = np.where(valid, f_y * Yc / Zc + H_img / 2, -1.0)
+
+    in_bounds = (valid
+                 & (x_img >= 0) & (x_img < W_img - 1)
+                 & (y_img >= 0) & (y_img < H_img - 1))
+
+    # Interpolation bilinéaire
+    x0 = np.clip(np.floor(x_img).astype(np.int32), 0, W_img - 1)
+    x1 = np.clip(x0 + 1, 0, W_img - 1)
+    y0 = np.clip(np.floor(y_img).astype(np.int32), 0, H_img - 1)
+    y1 = np.clip(y0 + 1, 0, H_img - 1)
+
+    wx = (x_img - np.floor(x_img))[..., np.newaxis]
+    wy = (y_img - np.floor(y_img))[..., np.newaxis]
+
+    ib = in_bounds
+    c00 = img_arr[y0[ib], x0[ib]].astype(np.float32)
+    c10 = img_arr[y0[ib], x1[ib]].astype(np.float32)
+    c01 = img_arr[y1[ib], x0[ib]].astype(np.float32)
+    c11 = img_arr[y1[ib], x1[ib]].astype(np.float32)
+
+    interp = (c00 * (1 - wx[ib]) * (1 - wy[ib])
+              + c10 * wx[ib] * (1 - wy[ib])
+              + c01 * (1 - wx[ib]) * wy[ib]
+              + c11 * wx[ib] * wy[ib])
+
+    # Poids : cosinus depuis le centre (fusion douce sur les chevauchements)
+    cx_norm = (x_img[ib] - W_img / 2) / (W_img / 2)
+    cy_norm = (y_img[ib] - H_img / 2) / (H_img / 2)
+    weight = (np.cos(cx_norm * np.pi / 2) * np.cos(cy_norm * np.pi / 2))
+    weight = np.maximum(weight, 0)
+
+    rgb_out = np.zeros((eq_h, eq_w, 3), dtype=np.float32)
+    mask_out = np.zeros((eq_h, eq_w), dtype=np.float32)
+
+    rgb_out[ib] = interp * weight[..., np.newaxis]
+    mask_out[ib] = weight
+
+    return rgb_out, mask_out
+
+
+def stitch_sphere(items: list, eq_w: int = EQ_WIDTH, eq_h: int = EQ_HEIGHT) -> np.ndarray:
+    """
+    Assemble une liste de (jpg_path, pitch_deg, yaw_deg) en image équirectangulaire.
+    items : list de tuples (path: str, pitch: float, yaw: float)
+    """
+    rgb_acc = np.zeros((eq_h, eq_w, 3), dtype=np.float32)
+    weight_acc = np.zeros((eq_h, eq_w), dtype=np.float32)
+
+    for path, pitch_deg, yaw_deg in items:
+        img = np.array(Image.open(path).convert("RGB"))
+        rgb_w, mask = project_to_equirec(img, pitch_deg, yaw_deg,
+                                          FOV_H, FOV_V, eq_w, eq_h)
+        rgb_acc += rgb_w
+        weight_acc += mask
+
+    # Division sécurisée (éviter division par zéro)
+    w = np.maximum(weight_acc, 1e-6)[..., np.newaxis]
+    result = np.clip(rgb_acc / w, 0, 255).astype(np.uint8)
+    return result
 
 
 def folder_to_output_name(folder_name: str) -> str:
