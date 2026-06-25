@@ -193,11 +193,37 @@ def project_to_equirec(img_arr: np.ndarray,
     return rgb_out, mask_out
 
 
-def stitch_sphere(items: list, eq_w: int = EQ_WIDTH, eq_h: int = EQ_HEIGHT) -> np.ndarray:
+def stitch_sphere(items: list, eq_w: int = EQ_WIDTH, eq_h: int = EQ_HEIGHT) -> "np.ndarray | None":
     """
-    Assemble une liste de (jpg_path, pitch_deg, yaw_deg) en image équirectangulaire.
+    Assemble une sphère DJI via OpenCV Stitcher (feature matching, pas de ghosting).
+    Fallback vers projection numpy si OpenCV échoue.
     items : list de tuples (path: str, pitch: float, yaw: float)
     """
+    jpg_paths = [path for path, _, _ in items]
+    pitches = [p for _, p, _ in items]
+
+    images = [cv2.imread(p) for p in jpg_paths]
+    images = [img for img in images if img is not None]
+
+    if len(images) >= 2:
+        stitcher = cv2.Stitcher_create(cv2.Stitcher_PANORAMA)
+        status, pano = stitcher.stitch(images)
+        if status == cv2.Stitcher_OK:
+            result = cv2.cvtColor(pano, cv2.COLOR_BGR2RGB)
+            # Placer dans canvas eq_w × eq_h selon la couverture verticale réelle
+            top_px = max(0, int((90.0 - max(pitches)) / 180.0 * eq_h))
+            target_h = eq_h - top_px
+            resized = cv2.resize(result, (eq_w, target_h), interpolation=cv2.INTER_LANCZOS4)
+            canvas = np.zeros((eq_h, eq_w, 3), dtype=np.uint8)
+            canvas[top_px:top_px + resized.shape[0], :] = resized
+            return canvas
+
+    # Fallback : projection numpy (pas de feature matching, possible ghosting)
+    return _stitch_sphere_numpy(items, eq_w, eq_h)
+
+
+def _stitch_sphere_numpy(items: list, eq_w: int = EQ_WIDTH, eq_h: int = EQ_HEIGHT) -> np.ndarray:
+    """Projection numpy équirectangulaire sans feature matching (fallback)."""
     rgb_acc = np.zeros((eq_h, eq_w, 3), dtype=np.float32)
     weight_acc = np.zeros((eq_h, eq_w), dtype=np.float32)
 
@@ -208,7 +234,6 @@ def stitch_sphere(items: list, eq_w: int = EQ_WIDTH, eq_h: int = EQ_HEIGHT) -> n
         rgb_acc += rgb_w
         weight_acc += mask
 
-    # Division sécurisée (éviter division par zéro)
     w = np.maximum(weight_acc, 1e-6)[..., np.newaxis]
     result = np.clip(rgb_acc / w, 0, 255).astype(np.uint8)
     return result
