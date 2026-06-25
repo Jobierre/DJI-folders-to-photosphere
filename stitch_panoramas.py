@@ -3,6 +3,8 @@ import argparse
 import os
 import re
 import sys
+import struct
+import io
 import cv2
 import numpy as np
 from PIL import Image
@@ -210,6 +212,92 @@ def stitch_sphere(items: list, eq_w: int = EQ_WIDTH, eq_h: int = EQ_HEIGHT) -> n
     w = np.maximum(weight_acc, 1e-6)[..., np.newaxis]
     result = np.clip(rgb_acc / w, 0, 255).astype(np.uint8)
     return result
+
+
+def _build_photo_sphere_xmp(width: int, height: int) -> bytes:
+    xmp = (
+        '<?xpacket begin="\xef\xbb\xbf" id="W5M0MpCehiHzreSzNTczkc9d"?>'
+        '<x:xmpmeta xmlns:x="adobe:ns:meta/">'
+        '<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+        '<rdf:Description rdf:about="" '
+        'xmlns:GPano="http://ns.google.com/photos/1.0/panorama/">'
+        '<GPano:UsePanoramaViewer>True</GPano:UsePanoramaViewer>'
+        '<GPano:ProjectionType>equirectangular</GPano:ProjectionType>'
+        f'<GPano:FullPanoWidthPixels>{width}</GPano:FullPanoWidthPixels>'
+        f'<GPano:FullPanoHeightPixels>{height}</GPano:FullPanoHeightPixels>'
+        f'<GPano:CroppedAreaImageWidthPixels>{width}</GPano:CroppedAreaImageWidthPixels>'
+        f'<GPano:CroppedAreaImageHeightPixels>{height}</GPano:CroppedAreaImageHeightPixels>'
+        '<GPano:CroppedAreaLeftPixels>0</GPano:CroppedAreaLeftPixels>'
+        '<GPano:CroppedAreaTopPixels>0</GPano:CroppedAreaTopPixels>'
+        '</rdf:Description>'
+        '</rdf:RDF>'
+        '</x:xmpmeta>'
+        '<?xpacket end="w"?>'
+    ).encode("utf-8")
+    return xmp
+
+
+def _inject_xmp_into_jpeg(jpeg_bytes: bytes, xmp_data: bytes) -> bytes:
+    """Insère un segment APP1 XMP après le marqueur SOI (0xFFD8) du JPEG."""
+    namespace = b"http://ns.adobe.com/xap/1.0/\x00"
+    payload = namespace + xmp_data
+    # Longueur APP1 = 2 octets longueur (inclus) + payload
+    length = len(payload) + 2
+    app1 = b"\xff\xe1" + struct.pack(">H", length) + payload
+    # Insérer après SOI (2 premiers octets)
+    return jpeg_bytes[:2] + app1 + jpeg_bytes[2:]
+
+
+def save_panorama(img_arr: np.ndarray, output_path: str,
+                  source_jpg: str, is_sphere: bool):
+    """
+    Sauvegarde img_arr (RGB numpy) en JPEG.
+    Copie date + GPS depuis source_jpg.
+    Si is_sphere=True, injecte XMP Google Photo Sphere.
+    """
+    from PIL import Image as PILImage
+    import piexif
+
+    pil_img = PILImage.fromarray(img_arr, "RGB")
+    W, H = pil_img.size
+
+    # Copier EXIF de base depuis la source (date, GPS, make/model)
+    try:
+        src = PILImage.open(source_jpg)
+        exif_bytes = src.info.get("exif", b"")
+        if exif_bytes:
+            exif_dict = piexif.load(exif_bytes)
+            # Garder seulement 0th (make/model/date) et GPS
+            clean = {
+                "0th": {k: v for k, v in exif_dict.get("0th", {}).items()
+                        if k in (271, 272, 306)},  # Make, Model, DateTime
+                "Exif": {k: v for k, v in exif_dict.get("Exif", {}).items()
+                         if k in (36867, 36868)},  # DateTimeOriginal, DateTimeDigitized
+                "GPS": exif_dict.get("GPS", {}),
+                "1st": {},
+                "thumbnail": None,
+            }
+            exif_bytes = piexif.dump(clean)
+        else:
+            exif_bytes = b""
+    except Exception:
+        exif_bytes = b""
+
+    # Sauvegarder en mémoire
+    buf = io.BytesIO()
+    save_kwargs = {"format": "JPEG", "quality": 92}
+    if exif_bytes:
+        save_kwargs["exif"] = exif_bytes
+    pil_img.save(buf, **save_kwargs)
+    jpeg_bytes = buf.getvalue()
+
+    # Injecter XMP Photo Sphere si sphère
+    if is_sphere:
+        xmp_data = _build_photo_sphere_xmp(W, H)
+        jpeg_bytes = _inject_xmp_into_jpeg(jpeg_bytes, xmp_data)
+
+    with open(output_path, "wb") as f:
+        f.write(jpeg_bytes)
 
 
 def folder_to_output_name(folder_name: str) -> str:
