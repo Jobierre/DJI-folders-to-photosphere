@@ -3,6 +3,8 @@ import argparse
 import os
 import re
 import sys
+import cv2
+import numpy as np
 
 PANORAMA_DIR = "PANORAMA"
 OUTPUT_DIR = "OUTPUT"
@@ -62,6 +64,28 @@ def classify_panorama(folder_path: str):
         return "sphere", jpg_paths, angles
     else:
         return "flat", jpg_paths, angles
+
+
+def stitch_flat(jpg_paths: list) -> "np.ndarray | None":
+    """Assemble des photos en panorama plat via OpenCV Stitcher."""
+    images = []
+    for path in jpg_paths:
+        img = cv2.imread(path)
+        if img is None:
+            return None
+        images.append(img)
+
+    if len(images) < 2:
+        return None
+
+    stitcher = cv2.Stitcher_create(cv2.Stitcher_PANORAMA)
+    status, pano = stitcher.stitch(images)
+
+    if status != cv2.Stitcher_OK:
+        return None
+
+    # Convertir BGR → RGB pour cohérence avec le reste du pipeline
+    return cv2.cvtColor(pano, cv2.COLOR_BGR2RGB)
 
 
 def folder_to_output_name(folder_name: str) -> str:
