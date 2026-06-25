@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 import os
+import re
 import sys
 
 PANORAMA_DIR = "PANORAMA"
@@ -9,6 +10,58 @@ FOV_H = 82.1
 FOV_V = 66.4
 EQ_WIDTH = 8000
 EQ_HEIGHT = 4000
+
+
+def read_gimbal_angles(jpg_path: str):
+    """Lit GimbalPitchDegree et GimbalYawDegree depuis les XMP DJI embeddés."""
+    try:
+        with open(jpg_path, "rb") as f:
+            data = f.read()
+    except OSError:
+        return None
+
+    start = data.find(b"<x:xmpmeta")
+    end = data.find(b"</x:xmpmeta>")
+    if start == -1 or end == -1:
+        return None
+
+    xmp = data[start:end + 12].decode("utf-8", errors="replace")
+
+    pitch_m = re.search(r"GimbalPitchDegree[^<\"]*[=\">]([+-]?\d+\.?\d*)", xmp)
+    yaw_m = re.search(r"GimbalYawDegree[^<\"]*[=\">]([+-]?\d+\.?\d*)", xmp)
+
+    if pitch_m is None or yaw_m is None:
+        return None
+
+    return float(pitch_m.group(1)), float(yaw_m.group(1))
+
+
+def classify_panorama(folder_path: str):
+    """
+    Retourne (mode, jpg_paths, angles).
+    mode = 'skip' si 1 seule photo JPG.
+    mode = 'flat' si tous les pitches sont dans ±5° d'un même niveau.
+    mode = 'sphere' si ≥3 niveaux de pitch distincts (arrondi à 5°).
+    """
+    jpg_paths = get_jpg_paths(folder_path)
+
+    if len(jpg_paths) <= 1:
+        return "skip", [], []
+
+    angles = []
+    for path in jpg_paths:
+        result = read_gimbal_angles(path)
+        if result is None:
+            # Fallback : si XMP manquant, on ne peut pas classifier → flat par défaut
+            return "flat", jpg_paths, []
+        angles.append(result)
+
+    pitch_buckets = set(round(p / 5) * 5 for p, _ in angles)
+
+    if len(pitch_buckets) >= 3:
+        return "sphere", jpg_paths, angles
+    else:
+        return "flat", jpg_paths, angles
 
 
 def folder_to_output_name(folder_name: str) -> str:

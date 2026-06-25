@@ -3,3 +3,5 @@ dji*.html
 *.JPG
 *.JEPG
 *.DNG
+__pycache__
+.env
